@@ -15,7 +15,7 @@ client = OpenAI(
 # None = random mode
 forced_mode = None
 
-MODEL = "cohere/north-mini-code:free"
+MODEL = "nvidia/nemotron-3.5-lightning:free"
 MAX_RETRIES = 2
 RETRY_DELAY = 2
 
