@@ -4,7 +4,7 @@ import random
 import time
 import memory
 import discord
-from discord.ext import commands, tasks
+from discord.ext import commands
 from discord import app_commands
 from dotenv import load_dotenv
 
@@ -21,7 +21,6 @@ start_time = time.time()
 # INTENTS
 intents = discord.Intents.default()
 intents.message_content = True
-intents.members = True
 
 bot = commands.Bot(
     command_prefix="!",
@@ -34,6 +33,8 @@ bot = commands.Bot(
 # ======================
 
 history_import_tasks = {}
+import_semaphore = asyncio.Semaphore(1)
+IMPORT_BATCH_SIZE = 50
 
 MEMORY_NOTICE = (
     "🧠 **Koro server memory notice**\n\n"
@@ -80,14 +81,42 @@ def eligible_for_automatic_memory(channel):
     )
 
 
+def _write_import_batch(guild_id, channel_id, batch, last_id, complete=False):
+    """Persist one batch of historical messages and its checkpoint in one thread."""
+    if batch:
+        memory.store_messages_batch(
+            guild_id,
+            channel_id,
+            batch,
+            is_private=False,
+        )
+    memory.update_import_progress(
+        guild_id,
+        channel_id,
+        last_id,
+        complete,
+    )
+
+
 async def import_channel_history(channel):
-    """Import accessible history, resuming from the saved checkpoint."""
+    """Import accessible history one channel at a time in throttled batches."""
     guild = channel.guild
     key = (guild.id, channel.id)
 
     try:
-        while memory.is_guild_enabled(guild.id):
-            if not eligible_for_automatic_memory(channel):
+        async with import_semaphore:
+            enabled = await asyncio.to_thread(
+                memory.is_guild_enabled,
+                guild.id,
+            )
+            if not enabled:
+                return
+
+            eligible = await asyncio.to_thread(
+                eligible_for_automatic_memory,
+                channel,
+            )
+            if not eligible:
                 return
 
             progress = await asyncio.to_thread(
@@ -101,7 +130,7 @@ async def import_channel_history(channel):
 
             last_id = progress["last_message_id"]
             after = discord.Object(id=int(last_id)) if last_id else None
-            processed = 0
+            batch = []
 
             try:
                 async for message in channel.history(
@@ -109,31 +138,45 @@ async def import_channel_history(channel):
                     oldest_first=True,
                     after=after,
                 ):
-                    if not memory.is_guild_enabled(guild.id):
-                        return
-
-                    await asyncio.to_thread(
-                        remember_discord_message,
-                        message,
-                    )
-
                     last_id = str(message.id)
-                    processed += 1
 
-                    # Save progress periodically in case the bot restarts.
-                    if processed % 50 == 0:
+                    if (
+                        not message.author.bot
+                        and message.content
+                        and not message.content.startswith("!")
+                    ):
+                        batch.append((
+                            message.id,
+                            message.author.id,
+                            message.author.display_name,
+                            message.content,
+                            message.created_at.timestamp(),
+                        ))
+
+                    if len(batch) >= IMPORT_BATCH_SIZE:
+                        enabled = await asyncio.to_thread(
+                            memory.is_guild_enabled,
+                            guild.id,
+                        )
+                        if not enabled:
+                            return
+
                         await asyncio.to_thread(
-                            memory.update_import_progress,
+                            _write_import_batch,
                             guild.id,
                             channel.id,
+                            batch,
                             last_id,
                             False,
                         )
+                        batch.clear()
+                        await asyncio.sleep(1.5)
 
                 await asyncio.to_thread(
-                    memory.update_import_progress,
+                    _write_import_batch,
                     guild.id,
                     channel.id,
+                    batch,
                     last_id,
                     True,
                 )
@@ -142,14 +185,12 @@ async def import_channel_history(channel):
                     f"MEMORY IMPORT COMPLETE: "
                     f"{guild.name} / {channel.name}"
                 )
-                return
 
             except discord.Forbidden:
                 print(
                     f"MEMORY IMPORT SKIPPED: no history permission "
                     f"for {guild.name} / {channel.name}"
                 )
-                return
 
             except discord.HTTPException as exc:
                 # Leave the checkpoint incomplete so a later run can retry.
@@ -157,7 +198,6 @@ async def import_channel_history(channel):
                     f"MEMORY IMPORT PAUSED: "
                     f"{guild.name} / {channel.name}: {exc}"
                 )
-                return
 
     except Exception as exc:
         print(
@@ -182,7 +222,7 @@ def start_channel_import(channel):
 
 
 async def start_server_imports(guild):
-    """Queue eligible public channels and accessible public threads."""
+    """Queue eligible public text channels and active public threads."""
     channels = list(guild.text_channels)
 
     channels.extend(
@@ -190,32 +230,29 @@ async def start_server_imports(guild):
         if thread not in channels
     )
 
-    # Include accessible archived public threads when Discord permits it.
-    for parent in guild.text_channels:
-        if not eligible_for_automatic_memory(parent):
-            continue
-
-        try:
-            async for thread in parent.archived_threads(
-                limit=None,
-                private=False,
-            ):
-                if thread not in channels:
-                    channels.append(thread)
-        except (discord.Forbidden, discord.HTTPException, AttributeError):
-            pass
-
     for channel in channels:
-        if eligible_for_automatic_memory(channel):
+        eligible = await asyncio.to_thread(
+            eligible_for_automatic_memory,
+            channel,
+        )
+        if eligible:
             start_channel_import(channel)
 
 
 async def ensure_automatic_memory(guild):
     """Publish the notice first; activate only after it succeeds."""
     try:
-        if memory.has_memory_notice(guild.id):
+        already_noticed = await asyncio.to_thread(
+            memory.has_memory_notice,
+            guild.id,
+        )
+        if already_noticed:
             # Respect an administrator's decision to disable memory.
-            if memory.is_guild_enabled(guild.id):
+            enabled = await asyncio.to_thread(
+                memory.is_guild_enabled,
+                guild.id,
+            )
+            if enabled:
                 await start_server_imports(guild)
             return
 
@@ -272,6 +309,7 @@ async def ensure_automatic_memory(guild):
 
     except Exception as exc:
         print(f"AUTOMATIC MEMORY SETUP ERROR for {guild.name}: {exc}")
+
 
 # ======================
 # MEMORY HELPERS
@@ -378,12 +416,19 @@ def remember_discord_message(message):
         is_private=is_private_channel(message.channel),
     )
 
+
 # ======================
 # MEMORY EVENTS
 # ======================
 
 @bot.listen("on_message")
 async def memory_on_message(message):
+    if message.guild is None or message.author.bot:
+        return
+
+    if not message.content or message.content.startswith("!"):
+        return
+
     try:
         await asyncio.to_thread(
             remember_discord_message,
@@ -426,6 +471,7 @@ async def memory_on_message_delete(message):
             )
     except Exception as exc:
         print("MEMORY DELETE ERROR:", exc)
+
 
 # ======================
 # MEMORY COMMANDS
@@ -654,14 +700,19 @@ async def memory_search(
         )
         return
 
-    if not memory.is_guild_enabled(interaction.guild.id):
+    enabled = await asyncio.to_thread(
+        memory.is_guild_enabled,
+        interaction.guild.id,
+    )
+    if not enabled:
         await interaction.response.send_message(
             "Server memory is disabled.",
             ephemeral=True,
         )
         return
 
-    allowed_channels = get_searchable_channels(
+    allowed_channels = await asyncio.to_thread(
+        get_searchable_channels,
         interaction.guild,
         interaction.user,
     )
@@ -844,7 +895,10 @@ async def memory_clear(interaction: discord.Interaction):
 bot.tree.add_command(memory_group)
 
 
+# ======================
 # EVENTS
+# ======================
+
 @bot.event
 async def on_ready():
     try:
@@ -855,18 +909,22 @@ async def on_ready():
             activity=custom_status,
             status=discord.Status.online,
         )
-
-        synced = await bot.tree.sync()
-        print(f"✔️ Synced {len(synced)} slash commands")
-
     except Exception as exc:
-        print(f"❌ Sync error: {exc}")
+        print(f"❌ Presence error: {exc}")
 
     print(f"🤖 Koro online as {bot.user}")
 
     # Set up eligible servers without repeating an existing notice.
     for guild in bot.guilds:
         await ensure_automatic_memory(guild)
+
+
+@bot.command()
+@commands.is_owner()
+async def sync(ctx):
+    """Manually sync slash commands when definitions change."""
+    synced = await bot.tree.sync()
+    await ctx.send(f"✔️ Synced {len(synced)} slash commands.")
 
 
 @bot.event
@@ -878,26 +936,37 @@ async def on_guild_join(guild):
 @bot.event
 async def on_guild_channel_create(channel):
     # Import existing history in a newly created eligible text channel.
-    if (
-        isinstance(channel, discord.TextChannel)
-        and memory.is_guild_enabled(channel.guild.id)
-        and eligible_for_automatic_memory(channel)
-    ):
-        start_channel_import(channel)
+    if isinstance(channel, discord.TextChannel):
+        enabled = await asyncio.to_thread(
+            memory.is_guild_enabled,
+            channel.guild.id,
+        )
+        eligible = await asyncio.to_thread(
+            eligible_for_automatic_memory,
+            channel,
+        )
+        if enabled and eligible:
+            start_channel_import(channel)
 
 
 @bot.event
 async def on_thread_create(thread):
     # Import an eligible newly created public thread.
-    if (
-        memory.is_guild_enabled(thread.guild.id)
-        and eligible_for_automatic_memory(thread)
-    ):
+    enabled = await asyncio.to_thread(
+        memory.is_guild_enabled,
+        thread.guild.id,
+    )
+    eligible = await asyncio.to_thread(
+        eligible_for_automatic_memory,
+        thread,
+    )
+    if enabled and eligible:
         start_channel_import(thread)
 
 
 # ======================
-# AI COMMANDS# ======================
+# AI COMMANDS
+# ======================
 
 @bot.command()
 async def chat(ctx, *, message=None):
@@ -912,44 +981,47 @@ async def chat(ctx, *, message=None):
             memory_context = None
 
             # Retrieve server-specific memories only.
-            if (
-                ctx.guild is not None
-                and memory.is_guild_enabled(ctx.guild.id)
-            ):
-                allowed_channels = get_searchable_channels(
-                    ctx.guild,
-                    ctx.author,
-                )
-
-                results = await asyncio.to_thread(
-                    memory.search_messages,
+            if ctx.guild is not None:
+                enabled = await asyncio.to_thread(
+                    memory.is_guild_enabled,
                     ctx.guild.id,
-                    message,
-                    allowed_channels,
-                    8,
                 )
+                if enabled:
+                    allowed_channels = await asyncio.to_thread(
+                        get_searchable_channels,
+                        ctx.guild,
+                        ctx.author,
+                    )
 
-                if results:
-                    memory_lines = []
+                    results = await asyncio.to_thread(
+                        memory.search_messages,
+                        ctx.guild.id,
+                        message,
+                        allowed_channels,
+                        8,
+                    )
 
-                    for row in results:
-                        channel = ctx.guild.get_channel(
-                            int(row["channel_id"])
-                        )
+                    if results:
+                        memory_lines = []
 
-                        channel_name = (
-                            f"#{channel.name}"
-                            if channel is not None
-                            else "unknown-channel"
-                        )
+                        for row in results:
+                            channel = ctx.guild.get_channel(
+                                int(row["channel_id"])
+                            )
 
-                        memory_lines.append(
-                            f"[{channel_name}] "
-                            f"{row['author_name']}: "
-                            f"{row['content'][:500]}"
-                        )
+                            channel_name = (
+                                f"#{channel.name}"
+                                if channel is not None
+                                else "unknown-channel"
+                            )
 
-                    memory_context = "\n".join(memory_lines)
+                            memory_lines.append(
+                                f"[{channel_name}] "
+                                f"{row['author_name']}: "
+                                f"{row['content'][:500]}"
+                            )
+
+                        memory_context = "\n".join(memory_lines)
 
             reply = await asyncio.to_thread(
                 ask_friend,
@@ -993,26 +1065,19 @@ async def mode(
     interaction: discord.Interaction,
     mode: str
 ):
-
     mode = mode.lower()
 
     if set_mode(mode):
-
         if mode == "random":
-
             await interaction.response.send_message(
                 "🎲 Koro is now random again."
             )
-
         else:
-
             await interaction.response.send_message(
                 f"🔄 Koro changed to "
                 f"**{mode.upper()} MODE**."
             )
-
     else:
-
         await interaction.response.send_message(
             "❌ Invalid mode."
         )
@@ -1025,18 +1090,14 @@ async def mode(
 async def status(
     interaction: discord.Interaction
 ):
-
     current = get_mode()
 
     if current == "random":
-
         text = (
             "🎲 Current mode: **RANDOM**\n"
             "10% Normal / 45% Brainrot / 45% Socrates"
         )
-
     else:
-
         text = (
             f"🎭 Current mode: "
             f"**{current.upper()} MODE**"
@@ -1058,7 +1119,6 @@ async def status(
 async def help_command(
     interaction: discord.Interaction
 ):
-
     embed = discord.Embed(
         title="🤖 Koro Commands",
         description="Here are Koro's commands:",
@@ -1113,7 +1173,6 @@ async def help_command(
 async def about(
     interaction: discord.Interaction
 ):
-
     embed = discord.Embed(
         title="🤖 Koro",
         description="An AI-powered Discord bot.",
@@ -1150,7 +1209,6 @@ async def about(
 async def invite(
     interaction: discord.Interaction
 ):
-
     invite_link = (
         "https://discord.com/oauth2/authorize"
         "?client_id=1368858230993719308"
@@ -1184,7 +1242,6 @@ async def invite(
 async def ping(
     interaction: discord.Interaction
 ):
-
     latency = round(
         bot.latency * 1000
     )
@@ -1201,7 +1258,6 @@ async def ping(
 async def uptime(
     interaction: discord.Interaction
 ):
-
     seconds = int(
         time.time() - start_time
     )
@@ -1229,7 +1285,6 @@ async def userinfo(
     interaction: discord.Interaction,
     user: discord.Member = None
 ):
-
     user = user or interaction.user
 
     embed = discord.Embed(
@@ -1258,7 +1313,6 @@ async def userinfo(
 async def server(
     interaction: discord.Interaction
 ):
-
     guild = interaction.guild
 
     embed = discord.Embed(
@@ -1288,7 +1342,6 @@ async def server(
 async def membercount(
     interaction: discord.Interaction
 ):
-
     await interaction.response.send_message(
         f"👥 Members: **{interaction.guild.member_count}**"
     )
@@ -1305,7 +1358,6 @@ async def membercount(
 async def coinflip(
     interaction: discord.Interaction
 ):
-
     await interaction.response.send_message(
         random.choice(
             [
@@ -1323,7 +1375,6 @@ async def coinflip(
 async def dice(
     interaction: discord.Interaction
 ):
-
     await interaction.response.send_message(
         f"🎲 You rolled **{random.randint(1, 6)}**"
     )
@@ -1336,7 +1387,6 @@ async def dice(
 async def joke(
     interaction: discord.Interaction
 ):
-
     jokes = [
         "404 joke not found."
     ]
@@ -1357,7 +1407,6 @@ async def joke(
 async def support(
     interaction: discord.Interaction
 ):
-
     await interaction.response.send_message(
         f"🛠 Koro Support\n\n"
         f"GitHub:\n{GITHUB}"
@@ -1371,7 +1420,6 @@ async def support(
 async def feedback(
     interaction: discord.Interaction
 ):
-
     await interaction.response.send_message(
         f"💡 Submit feedback here:\n"
         f"{GITHUB}/issues"
