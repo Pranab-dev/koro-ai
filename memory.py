@@ -105,6 +105,25 @@ def initialize_database():
             )
         """)
 
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS import_progress (
+                guild_id TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                last_message_id TEXT,
+                complete INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (guild_id, channel_id)
+            )
+        """)
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS memory_notices (
+                guild_id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                posted_at REAL NOT NULL
+            )
+        """)
+
 
 # =========================
 # SERVER SETTINGS
@@ -135,6 +154,7 @@ def is_guild_enabled(guild_id):
     settings = get_guild_settings(guild_id)
     return bool(settings["enabled"])
 
+
 def activate_guild_memory(guild_id, notice_channel_id):
     """Activate collection after the public notice has been posted."""
     guild_id = str(guild_id)
@@ -154,14 +174,6 @@ def activate_guild_memory(guild_id, notice_channel_id):
         """, (guild_id, time.time()))
 
         db.execute("""
-            CREATE TABLE IF NOT EXISTS memory_notices (
-                guild_id TEXT PRIMARY KEY,
-                channel_id TEXT NOT NULL,
-                posted_at REAL NOT NULL
-            )
-        """)
-
-        db.execute("""
             INSERT INTO memory_notices (
                 guild_id, channel_id, posted_at
             )
@@ -173,6 +185,7 @@ def activate_guild_memory(guild_id, notice_channel_id):
         """, (guild_id, notice_channel_id, time.time()))
 
     return True
+
 
 def set_guild_enabled(
     guild_id,
@@ -395,6 +408,103 @@ def store_message(
 
     return True
 
+
+def store_messages_batch(
+    guild_id,
+    channel_id,
+    records,
+    is_private=False,
+):
+    """
+    Insert a batch of message tuples in a single SQLite transaction.
+    records: list of (message_id, author_id, author_name, content, created_at)
+    """
+    if not records:
+        return 0
+
+    guild_id = str(guild_id)
+    channel_id = str(channel_id)
+
+    if not is_channel_enabled(
+        guild_id,
+        channel_id,
+        is_private=is_private,
+    ):
+        return 0
+
+    with _connect() as db:
+        settings = db.execute("""
+            SELECT enabled
+            FROM guild_settings
+            WHERE guild_id = ?
+        """, (guild_id,)).fetchone()
+
+        if not settings or not settings["enabled"]:
+            return 0
+
+        msg_rows = []
+        search_rows = []
+        search_ids = []
+
+        for msg_id, author_id, author_name, content, created_at in records:
+            clean = (content or "").strip()[:MAX_MESSAGE_LENGTH]
+            if not clean:
+                continue
+
+            mid = str(msg_id)
+            aname = str(author_name)[:200]
+            ts = float(created_at) if created_at is not None else time.time()
+
+            search_ids.append((guild_id, mid))
+            msg_rows.append((
+                guild_id,
+                channel_id,
+                mid,
+                str(author_id),
+                aname,
+                clean,
+                ts,
+            ))
+            search_rows.append((
+                guild_id,
+                channel_id,
+                mid,
+                aname,
+                clean,
+            ))
+
+        if not msg_rows:
+            return 0
+
+        db.executemany("""
+            DELETE FROM message_search
+            WHERE guild_id = ? AND message_id = ?
+        """, search_ids)
+
+        db.executemany("""
+            INSERT INTO messages (
+                guild_id, channel_id, message_id,
+                author_id, author_name, content, created_at, edited_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+            ON CONFLICT(guild_id, message_id)
+            DO UPDATE SET
+                channel_id = excluded.channel_id,
+                author_id = excluded.author_id,
+                author_name = excluded.author_name,
+                content = excluded.content
+        """, msg_rows)
+
+        db.executemany("""
+            INSERT INTO message_search (
+                guild_id, channel_id, message_id, author_name, content
+            )
+            VALUES (?, ?, ?, ?, ?)
+        """, search_rows)
+
+    return len(msg_rows)
+
+
 def delete_message(guild_id, message_id):
     """Delete one archived message and its search entry."""
     guild_id = str(guild_id)
@@ -606,94 +716,12 @@ def update_import_progress(
 def has_memory_notice(guild_id):
     """Check whether automatic memory setup has posted its notice."""
     with _connect() as db:
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS memory_notices (
-                guild_id TEXT PRIMARY KEY,
-                channel_id TEXT NOT NULL,
-                posted_at REAL NOT NULL
-            )
-        """)
-
         row = db.execute(
             "SELECT 1 FROM memory_notices WHERE guild_id = ?",
             (str(guild_id),),
         ).fetchone()
 
     return row is not None
-
-
-# =========================
-# STARTUP
-# =========================
-
-
-def initialize_database():
-    with _connect() as db:
-        db.execute("PRAGMA journal_mode=WAL")
-
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS guild_settings (
-                guild_id TEXT PRIMARY KEY,
-                enabled INTEGER NOT NULL DEFAULT 0,
-                notice_acknowledged INTEGER NOT NULL DEFAULT 0,
-                updated_by TEXT,
-                updated_at REAL NOT NULL
-            )
-        """)
-
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS channel_settings (
-                guild_id TEXT NOT NULL,
-                channel_id TEXT NOT NULL,
-                enabled INTEGER NOT NULL,
-                updated_by TEXT,
-                updated_at REAL NOT NULL,
-                PRIMARY KEY (guild_id, channel_id)
-            )
-        """)
-
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS messages (
-                guild_id TEXT NOT NULL,
-                channel_id TEXT NOT NULL,
-                message_id TEXT NOT NULL,
-                author_id TEXT NOT NULL,
-                author_name TEXT NOT NULL,
-                content TEXT NOT NULL,
-                created_at REAL NOT NULL,
-                edited_at REAL,
-                PRIMARY KEY (guild_id, message_id)
-            )
-        """)
-
-        db.execute("""
-            CREATE INDEX IF NOT EXISTS idx_messages_guild_channel
-            ON messages (guild_id, channel_id, created_at)
-        """)
-
-        db.execute("""
-            CREATE VIRTUAL TABLE IF NOT EXISTS message_search
-            USING fts5(
-                guild_id UNINDEXED,
-                channel_id UNINDEXED,
-                message_id UNINDEXED,
-                author_name,
-                content,
-                tokenize='unicode61'
-            )
-        """)
-
-       
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS import_progress (
-                guild_id TEXT NOT NULL,
-                channel_id TEXT NOT NULL,
-                last_message_id TEXT,
-                complete INTEGER NOT NULL DEFAULT 0,
-                updated_at REAL NOT NULL,
-                PRIMARY KEY (guild_id, channel_id)
-            )
-        """)
 
 
 initialize_database()
