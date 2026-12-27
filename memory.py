@@ -1,8 +1,8 @@
 import os
 import re
 import sqlite3
+import threading
 import time
-from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -11,599 +11,882 @@ from pathlib import Path
 # =========================
 
 DEFAULT_DB_PATH = Path("data") / "koro_memory.sqlite3"
-DB_PATH = Path(
-    os.getenv("KORO_MEMORY_DB_PATH", str(DEFAULT_DB_PATH))
-)
+DB_PATH = Path(os.getenv("KORO_MEMORY_DB_PATH", str(DEFAULT_DB_PATH)))
 
+SCHEMA_VERSION = 2
 MAX_MESSAGE_LENGTH = 4000
 DEFAULT_SEARCH_LIMIT = 8
 MAX_SEARCH_LIMIT = 20
 
+_STOPWORDS = frozenset({
+    "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
+    "have", "has", "had", "do", "does", "did", "will", "would", "shall",
+    "should", "can", "could", "may", "might", "must", "and", "or", "but",
+    "if", "then", "else", "when", "where", "why", "how", "what", "which",
+    "who", "whom", "this", "that", "these", "those", "i", "me", "my", "we",
+    "our", "you", "your", "he", "him", "his", "she", "her", "it", "its",
+    "they", "them", "their", "in", "on", "at", "to", "for", "of", "with",
+    "by", "from", "about", "as", "into", "like", "through", "after", "over",
+    "between", "out", "against", "during", "without", "before", "under",
+    "around", "among", "just", "very", "also", "so", "no", "not", "yes",
+    "hey", "hi", "hello", "bro", "koro", "please", "tell", "explain", "say",
+    "said", "remember", "talked", "mentioned", "anything", "something",
+})
+
 
 # =========================
-# DATABASE
+# SINGLETON STATE & CACHE
 # =========================
 
-@contextmanager
-def _connect():
-    """Open a database connection with safe defaults."""
+_lock = threading.RLock()
+_conn = None
+_include_private_default = True
+
+# In-memory caches eliminate DB queries on every Discord event.
+# _guild_cache: guild_id(int) -> enabled(bool)
+# _guild_notice_ack_cache: guild_id(int) -> notice_acknowledged(bool)
+# _notice_posted_cache: set[guild_id(int)]
+# _channel_cache: (guild_id(int), channel_id(int)) -> enabled(bool)
+_guild_cache = {}
+_guild_notice_ack_cache = {}
+_notice_posted_cache = set()
+_channel_cache = {}
+
+
+def set_include_private_default(enabled: bool):
+    """Configure whether channels hidden from @everyone are collected if Koro can see them."""
+    global _include_private_default
+    _include_private_default = bool(enabled)
+
+
+def _get_conn() -> sqlite3.Connection:
+    """Return the persistent SQLite connection."""
+    global _conn
+    if _conn is not None:
+        return _conn
+
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-
-    connection = sqlite3.connect(
+    conn = sqlite3.connect(
         str(DB_PATH),
-        timeout=10
+        timeout=10,
+        check_same_thread=False,
+        isolation_level=None,  # Explicit transaction control
     )
-    connection.row_factory = sqlite3.Row
+    conn.row_factory = sqlite3.Row
 
+    # Low-CPU, low-RAM pragmas tuned for constrained containers.
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA temp_store = MEMORY")
+    conn.execute("PRAGMA cache_size = -4000")   # ~4 MB page cache cap
+    conn.execute("PRAGMA mmap_size = 0")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA wal_autocheckpoint = 1000")
+
+    _conn = conn
+    return _conn
+
+
+def close():
+    """Flush WAL and close the persistent SQLite connection cleanly."""
+    global _conn
+    with _lock:
+        if _conn is None:
+            return
+        try:
+            _conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except sqlite3.Error:
+            pass
+        try:
+            _conn.close()
+        finally:
+            _conn = None
+
+
+# =========================
+# SCHEMA & MIGRATION
+# =========================
+
+def _table_exists(db: sqlite3.Connection, name: str) -> bool:
+    row = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?",
+        (name,),
+    ).fetchone()
+    return row is not None
+
+
+def _create_v2_tables(db: sqlite3.Connection):
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS guild_settings (
+            guild_id INTEGER PRIMARY KEY,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            notice_acknowledged INTEGER NOT NULL DEFAULT 0,
+            updated_by TEXT,
+            updated_at REAL NOT NULL
+        )
+    """)
+
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS channel_settings (
+            guild_id INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL,
+            enabled INTEGER NOT NULL,
+            updated_by TEXT,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (guild_id, channel_id)
+        )
+    """)
+
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS memory_notices (
+            guild_id INTEGER PRIMARY KEY,
+            channel_id INTEGER NOT NULL,
+            posted_at REAL NOT NULL
+        )
+    """)
+
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS channels (
+            channel_id INTEGER PRIMARY KEY,
+            guild_id INTEGER NOT NULL,
+            parent_id INTEGER,
+            name TEXT NOT NULL DEFAULT '',
+            is_private INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+
+    db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_channels_guild
+        ON channels (guild_id)
+    """)
+
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS messages (
+            message_id INTEGER PRIMARY KEY,
+            guild_id INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL,
+            author_id INTEGER NOT NULL,
+            author_name TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            edited_at REAL
+        )
+    """)
+
+    db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_messages_guild_channel_time
+        ON messages (guild_id, channel_id, created_at)
+    """)
+
+    # External-content FTS5: zero duplicate text, O(log N) deletes via rowid.
+    db.execute("""
+        CREATE VIRTUAL TABLE IF NOT EXISTS message_search
+        USING fts5(
+            author_name,
+            content,
+            content='messages',
+            content_rowid='message_id',
+            tokenize='unicode61'
+        )
+    """)
+
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS import_progress (
+            guild_id INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL,
+            last_message_id INTEGER,
+            complete INTEGER NOT NULL DEFAULT 0,
+            threads_complete INTEGER NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (guild_id, channel_id)
+        )
+    """)
+
+
+def _create_v2_triggers(db: sqlite3.Connection):
+    db.execute("""
+        CREATE TRIGGER IF NOT EXISTS messages_ai
+        AFTER INSERT ON messages BEGIN
+            INSERT INTO message_search(rowid, author_name, content)
+            VALUES (new.message_id, new.author_name, new.content);
+        END
+    """)
+
+    db.execute("""
+        CREATE TRIGGER IF NOT EXISTS messages_ad
+        AFTER DELETE ON messages BEGIN
+            INSERT INTO message_search(message_search, rowid, author_name, content)
+            VALUES ('delete', old.message_id, old.author_name, old.content);
+        END
+    """)
+
+    db.execute("""
+        CREATE TRIGGER IF NOT EXISTS messages_au
+        AFTER UPDATE OF author_name, content ON messages
+        WHEN old.author_name IS NOT new.author_name OR old.content IS NOT new.content
+        BEGIN
+            INSERT INTO message_search(message_search, rowid, author_name, content)
+            VALUES ('delete', old.message_id, old.author_name, old.content);
+            INSERT INTO message_search(rowid, author_name, content)
+            VALUES (new.message_id, new.author_name, new.content);
+        END
+    """)
+
+
+def _migrate_v1_to_v2(db: sqlite3.Connection):
+    """Upgrade legacy v1 TEXT/UNINDEXED schema to v2 without losing data."""
+    print("MEMORY: Migrating database schema from v1 to v2...")
+    v1_tables = [
+        "guild_settings",
+        "channel_settings",
+        "memory_notices",
+        "messages",
+        "import_progress",
+    ]
+    existing = [name for name in v1_tables if _table_exists(db, name)]
+
+    db.execute("BEGIN")
     try:
-        connection.execute("PRAGMA busy_timeout = 10000")
-        connection.execute("PRAGMA foreign_keys = ON")
-        yield connection
-        connection.commit()
+        db.execute("DROP TRIGGER IF EXISTS messages_ai")
+        db.execute("DROP TRIGGER IF EXISTS messages_ad")
+        db.execute("DROP TRIGGER IF EXISTS messages_au")
+        db.execute("DROP TABLE IF EXISTS message_search")
+
+        for name in existing:
+            db.execute(f"ALTER TABLE {name} RENAME TO _v1_{name}")
+
+        _create_v2_tables(db)
+
+        if "guild_settings" in existing:
+            db.execute("""
+                INSERT OR IGNORE INTO guild_settings
+                    (guild_id, enabled, notice_acknowledged, updated_by, updated_at)
+                SELECT
+                    CAST(guild_id AS INTEGER),
+                    enabled,
+                    notice_acknowledged,
+                    CAST(updated_by AS TEXT),
+                    updated_at
+                FROM _v1_guild_settings
+                WHERE guild_id GLOB '[0-9]*'
+            """)
+
+        if "channel_settings" in existing:
+            db.execute("""
+                INSERT OR IGNORE INTO channel_settings
+                    (guild_id, channel_id, enabled, updated_by, updated_at)
+                SELECT
+                    CAST(guild_id AS INTEGER),
+                    CAST(channel_id AS INTEGER),
+                    enabled,
+                    CAST(updated_by AS TEXT),
+                    updated_at
+                FROM _v1_channel_settings
+                WHERE guild_id GLOB '[0-9]*' AND channel_id GLOB '[0-9]*'
+            """)
+
+        if "memory_notices" in existing:
+            db.execute("""
+                INSERT OR IGNORE INTO memory_notices
+                    (guild_id, channel_id, posted_at)
+                SELECT
+                    CAST(guild_id AS INTEGER),
+                    CAST(channel_id AS INTEGER),
+                    posted_at
+                FROM _v1_memory_notices
+                WHERE guild_id GLOB '[0-9]*' AND channel_id GLOB '[0-9]*'
+            """)
+
+        if "messages" in existing:
+            db.execute("""
+                INSERT OR IGNORE INTO messages
+                    (message_id, guild_id, channel_id, author_id,
+                     author_name, content, created_at, edited_at)
+                SELECT
+                    CAST(message_id AS INTEGER),
+                    CAST(guild_id AS INTEGER),
+                    CAST(channel_id AS INTEGER),
+                    CAST(author_id AS INTEGER),
+                    author_name,
+                    content,
+                    created_at,
+                    edited_at
+                FROM _v1_messages
+                WHERE message_id GLOB '[0-9]*'
+                  AND guild_id GLOB '[0-9]*'
+                  AND channel_id GLOB '[0-9]*'
+                  AND author_id GLOB '[0-9]*'
+            """)
+
+        if "import_progress" in existing:
+            db.execute("""
+                INSERT OR IGNORE INTO import_progress
+                    (guild_id, channel_id, last_message_id,
+                     complete, threads_complete, updated_at)
+                SELECT
+                    CAST(guild_id AS INTEGER),
+                    CAST(channel_id AS INTEGER),
+                    CASE
+                        WHEN last_message_id GLOB '[0-9]*'
+                        THEN CAST(last_message_id AS INTEGER)
+                        ELSE NULL
+                    END,
+                    complete,
+                    0,
+                    updated_at
+                FROM _v1_import_progress
+                WHERE guild_id GLOB '[0-9]*' AND channel_id GLOB '[0-9]*'
+            """)
+
+        for name in existing:
+            db.execute(f"DROP TABLE IF EXISTS _v1_{name}")
+
+        _create_v2_triggers(db)
+        db.execute("INSERT INTO message_search(message_search) VALUES('rebuild')")
+        db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        db.execute("COMMIT")
+        print("MEMORY: v1 -> v2 migration complete.")
     except Exception:
-        connection.rollback()
+        db.execute("ROLLBACK")
         raise
-    finally:
-        connection.close()
+
+
+def _load_caches(db: sqlite3.Connection):
+    _guild_cache.clear()
+    _guild_notice_ack_cache.clear()
+    _notice_posted_cache.clear()
+    _channel_cache.clear()
+
+    for row in db.execute(
+        "SELECT guild_id, enabled, notice_acknowledged FROM guild_settings"
+    ):
+        gid = int(row["guild_id"])
+        _guild_cache[gid] = bool(row["enabled"])
+        _guild_notice_ack_cache[gid] = bool(row["notice_acknowledged"])
+
+    for row in db.execute("SELECT guild_id FROM memory_notices"):
+        _notice_posted_cache.add(int(row["guild_id"]))
+
+    for row in db.execute(
+        "SELECT guild_id, channel_id, enabled FROM channel_settings"
+    ):
+        _channel_cache[(int(row["guild_id"]), int(row["channel_id"]))] = bool(
+            row["enabled"]
+        )
 
 
 def initialize_database():
-    """Create Koro's persistent memory tables and search index."""
-    with _connect() as db:
-        db.execute("PRAGMA journal_mode = WAL")
+    """Initialize schema, migrate if older than v2, and warm settings cache."""
+    with _lock:
+        db = _get_conn()
+        version = db.execute("PRAGMA user_version").fetchone()[0]
 
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS guild_settings (
-                guild_id TEXT PRIMARY KEY,
-                enabled INTEGER NOT NULL DEFAULT 0,
-                notice_acknowledged INTEGER NOT NULL DEFAULT 0,
-                updated_by TEXT,
-                updated_at REAL NOT NULL
-            )
-        """)
+        if version < SCHEMA_VERSION and _table_exists(db, "messages"):
+            _migrate_v1_to_v2(db)
+        else:
+            db.execute("BEGIN")
+            try:
+                _create_v2_tables(db)
+                _create_v2_triggers(db)
+                db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                db.execute("COMMIT")
+            except Exception:
+                db.execute("ROLLBACK")
+                raise
 
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS channel_settings (
-                guild_id TEXT NOT NULL,
-                channel_id TEXT NOT NULL,
-                enabled INTEGER NOT NULL,
-                updated_by TEXT,
-                updated_at REAL NOT NULL,
-                PRIMARY KEY (guild_id, channel_id)
-            )
-        """)
-
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS messages (
-                guild_id TEXT NOT NULL,
-                channel_id TEXT NOT NULL,
-                message_id TEXT NOT NULL,
-                author_id TEXT NOT NULL,
-                author_name TEXT NOT NULL,
-                content TEXT NOT NULL,
-                created_at REAL NOT NULL,
-                edited_at REAL,
-                PRIMARY KEY (guild_id, message_id)
-            )
-        """)
-
-        db.execute("""
-            CREATE INDEX IF NOT EXISTS idx_messages_guild_channel
-            ON messages (guild_id, channel_id, created_at)
-        """)
-
-        # FTS5 provides efficient full-text search.
-        db.execute("""
-            CREATE VIRTUAL TABLE IF NOT EXISTS message_search
-            USING fts5(
-                guild_id UNINDEXED,
-                channel_id UNINDEXED,
-                message_id UNINDEXED,
-                author_name,
-                content,
-                tokenize = 'unicode61'
-            )
-        """)
-
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS import_progress (
-                guild_id TEXT NOT NULL,
-                channel_id TEXT NOT NULL,
-                last_message_id TEXT,
-                complete INTEGER NOT NULL DEFAULT 0,
-                updated_at REAL NOT NULL,
-                PRIMARY KEY (guild_id, channel_id)
-            )
-        """)
-
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS memory_notices (
-                guild_id TEXT PRIMARY KEY,
-                channel_id TEXT NOT NULL,
-                posted_at REAL NOT NULL
-            )
-        """)
+        _load_caches(db)
 
 
 # =========================
-# SERVER SETTINGS
+# SETTINGS (CACHED READS)
 # =========================
 
-def get_guild_settings(guild_id):
-    """Return settings for one server, creating defaults if needed."""
-    guild_id = str(guild_id)
+def is_guild_enabled(guild_id) -> bool:
+    """Instant RAM lookup."""
+    return _guild_cache.get(int(guild_id), False)
 
-    with _connect() as db:
-        db.execute("""
-            INSERT OR IGNORE INTO guild_settings (
-                guild_id, enabled, notice_acknowledged, updated_at
-            )
-            VALUES (?, 0, 0, ?)
-        """, (guild_id, time.time()))
 
+def has_memory_notice(guild_id) -> bool:
+    """Instant RAM lookup."""
+    return int(guild_id) in _notice_posted_cache
+
+
+def is_channel_enabled(
+    guild_id,
+    channel_id,
+    is_private: bool = False,
+    parent_id=None,
+) -> bool:
+    """
+    Instant RAM lookup enforcing server, parent-channel, and per-channel settings.
+    Explicit channel settings override parent settings.
+    """
+    gid = int(guild_id)
+    if not _guild_cache.get(gid, False):
+        return False
+
+    explicit = _channel_cache.get((gid, int(channel_id)))
+    if explicit is not None:
+        return explicit
+
+    if parent_id is not None and _channel_cache.get((gid, int(parent_id))) is False:
+        return False
+
+    return True if _include_private_default else not is_private
+
+
+def get_guild_settings(guild_id) -> dict:
+    gid = int(guild_id)
+    with _lock:
+        db = _get_conn()
         row = db.execute("""
             SELECT enabled, notice_acknowledged, updated_by, updated_at
             FROM guild_settings
             WHERE guild_id = ?
-        """, (guild_id,)).fetchone()
+        """, (gid,)).fetchone()
+        if row:
+            return dict(row)
+        return {
+            "enabled": 0,
+            "notice_acknowledged": 0,
+            "updated_by": None,
+            "updated_at": 0.0,
+        }
 
-        return dict(row)
 
+def activate_guild_memory(guild_id, notice_channel_id) -> bool:
+    """Mark notice posted and enable collection for a server."""
+    gid = int(guild_id)
+    cid = int(notice_channel_id)
+    now = time.time()
 
-def is_guild_enabled(guild_id):
-    settings = get_guild_settings(guild_id)
-    return bool(settings["enabled"])
+    with _lock:
+        db = _get_conn()
+        db.execute("BEGIN")
+        try:
+            db.execute("""
+                INSERT INTO guild_settings
+                    (guild_id, enabled, notice_acknowledged, updated_by, updated_at)
+                VALUES (?, 1, 0, 'automatic', ?)
+                ON CONFLICT(guild_id) DO UPDATE SET
+                    enabled = 1,
+                    updated_at = excluded.updated_at
+            """, (gid, now))
 
+            db.execute("""
+                INSERT INTO memory_notices (guild_id, channel_id, posted_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(guild_id) DO UPDATE SET
+                    channel_id = excluded.channel_id,
+                    posted_at = excluded.posted_at
+            """, (gid, cid, now))
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
 
-def activate_guild_memory(guild_id, notice_channel_id):
-    """Activate collection after the public notice has been posted."""
-    guild_id = str(guild_id)
-    notice_channel_id = str(notice_channel_id)
-
-    with _connect() as db:
-        db.execute("""
-            INSERT INTO guild_settings (
-                guild_id, enabled, notice_acknowledged,
-                updated_by, updated_at
-            )
-            VALUES (?, 1, 0, 'automatic', ?)
-            ON CONFLICT(guild_id)
-            DO UPDATE SET
-                enabled = 1,
-                updated_at = excluded.updated_at
-        """, (guild_id, time.time()))
-
-        db.execute("""
-            INSERT INTO memory_notices (
-                guild_id, channel_id, posted_at
-            )
-            VALUES (?, ?, ?)
-            ON CONFLICT(guild_id)
-            DO UPDATE SET
-                channel_id = excluded.channel_id,
-                posted_at = excluded.posted_at
-        """, (guild_id, notice_channel_id, time.time()))
+        _guild_cache[gid] = True
+        _guild_notice_ack_cache.setdefault(gid, False)
+        _notice_posted_cache.add(gid)
 
     return True
 
 
 def set_guild_enabled(
     guild_id,
-    enabled,
+    enabled: bool,
     actor_id,
-    notice_acknowledged=False
+    notice_acknowledged: bool = False,
 ):
-    """
-    Enable or disable collection for one server.
-
-    Enabling requires an explicit acknowledgement of the collection notice.
-    Call this only after the bot has verified the actor is a server admin.
-    """
-    guild_id = str(guild_id)
-    actor_id = str(actor_id)
+    gid = int(guild_id)
+    actor = str(actor_id)
     now = time.time()
 
-    with _connect() as db:
-        db.execute("""
-            INSERT OR IGNORE INTO guild_settings (
-                guild_id, enabled, notice_acknowledged, updated_at
-            )
-            VALUES (?, 0, 0, ?)
-        """, (guild_id, now))
+    if enabled and not notice_acknowledged:
+        raise ValueError(
+            "The server memory notice must be acknowledged before enabling collection."
+        )
 
+    with _lock:
+        db = _get_conn()
+        db.execute("BEGIN")
+        try:
+            db.execute("""
+                INSERT OR IGNORE INTO guild_settings
+                    (guild_id, enabled, notice_acknowledged, updated_at)
+                VALUES (?, 0, 0, ?)
+            """, (gid, now))
+
+            if enabled:
+                db.execute("""
+                    UPDATE guild_settings
+                    SET enabled = 1,
+                        notice_acknowledged = 1,
+                        updated_by = ?,
+                        updated_at = ?
+                    WHERE guild_id = ?
+                """, (actor, now, gid))
+            else:
+                db.execute("""
+                    UPDATE guild_settings
+                    SET enabled = 0,
+                        updated_by = ?,
+                        updated_at = ?
+                    WHERE guild_id = ?
+                """, (actor, now, gid))
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+
+        _guild_cache[gid] = bool(enabled)
         if enabled:
-            if not notice_acknowledged:
-                raise ValueError(
-                    "The server memory notice must be acknowledged "
-                    "before enabling collection."
-                )
+            _guild_notice_ack_cache[gid] = True
 
+
+def set_channel_enabled(guild_id, channel_id, enabled: bool, actor_id):
+    gid = int(guild_id)
+    cid = int(channel_id)
+    actor = str(actor_id)
+    val = int(bool(enabled))
+    now = time.time()
+
+    with _lock:
+        db = _get_conn()
+        db.execute("BEGIN")
+        try:
             db.execute("""
-                UPDATE guild_settings
-                SET enabled = 1,
-                    notice_acknowledged = 1,
-                    updated_by = ?,
-                    updated_at = ?
-                WHERE guild_id = ?
-            """, (actor_id, now, guild_id))
-        else:
-            db.execute("""
-                UPDATE guild_settings
-                SET enabled = 0,
-                    updated_by = ?,
-                    updated_at = ?
-                WHERE guild_id = ?
-            """, (actor_id, now, guild_id))
+                INSERT INTO channel_settings
+                    (guild_id, channel_id, enabled, updated_by, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id, channel_id) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at
+            """, (gid, cid, val, actor, now))
+
+            if enabled:
+                # Re-enabling clears any previous checkpoint so backfill checks from day 1.
+                db.execute("""
+                    DELETE FROM import_progress
+                    WHERE guild_id = ? AND channel_id = ?
+                """, (gid, cid))
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+
+        _channel_cache[(gid, cid)] = bool(enabled)
 
 
 # =========================
-# CHANNEL SETTINGS
+# BATCH STORAGE & CHANNELS
 # =========================
 
-def set_channel_enabled(
-    guild_id,
-    channel_id,
-    enabled,
-    actor_id
-):
+def _upsert_channel_metas(db: sqlite3.Connection, channel_metas):
+    if not channel_metas:
+        return
+    db.executemany("""
+        INSERT INTO channels (channel_id, guild_id, parent_id, name, is_private)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(channel_id) DO UPDATE SET
+            parent_id = excluded.parent_id,
+            name = excluded.name,
+            is_private = excluded.is_private
+    """, channel_metas)
+
+
+def flush_batch(inserts, edits, deletes, channel_metas=None):
     """
-    Explicitly enable or disable a channel.
+    Persist buffered live events in a single atomic SQLite transaction.
 
-    An explicit enable also permits an otherwise-private channel, provided
-    the bot and the requesting user have the necessary Discord permissions.
-    Those Discord permission checks must happen in bot.py.
+    inserts: list of (message_id, guild_id, channel_id, author_id, author_name, content, created_at)
+    edits:   list of (message_id, guild_id, channel_id, author_id, author_name, content, created_at, edited_at)
+    deletes: list of (guild_id, message_id)
+    channel_metas: list of (channel_id, guild_id, parent_id, name, is_private)
     """
-    guild_id = str(guild_id)
-    channel_id = str(channel_id)
-    actor_id = str(actor_id)
+    if not (inserts or edits or deletes or channel_metas):
+        return 0
 
-    with _connect() as db:
-        db.execute("""
-            INSERT INTO channel_settings (
-                guild_id, channel_id, enabled, updated_by, updated_at
-            )
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(guild_id, channel_id)
-            DO UPDATE SET
-                enabled = excluded.enabled,
-                updated_by = excluded.updated_by,
-                updated_at = excluded.updated_at
-        """, (
-            guild_id,
-            channel_id,
-            int(bool(enabled)),
-            actor_id,
-            time.time()
-        ))
+    with _lock:
+        db = _get_conn()
+        db.execute("BEGIN")
+        try:
+            _upsert_channel_metas(db, channel_metas)
 
+            if inserts:
+                db.executemany("""
+                    INSERT OR IGNORE INTO messages
+                        (message_id, guild_id, channel_id, author_id,
+                         author_name, content, created_at, edited_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+                """, inserts)
 
-def is_channel_enabled(guild_id, channel_id, is_private=False):
-    """
-    Determine whether a channel is eligible for collection.
+            if edits:
+                db.executemany("""
+                    INSERT INTO messages
+                        (message_id, guild_id, channel_id, author_id,
+                         author_name, content, created_at, edited_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(message_id) DO UPDATE SET
+                        channel_id = excluded.channel_id,
+                        author_id = excluded.author_id,
+                        author_name = excluded.author_name,
+                        content = excluded.content,
+                        edited_at = excluded.edited_at
+                """, edits)
 
-    Default behavior:
-    - Server memory must be enabled.
-    - Public channels are included unless explicitly disabled.
-    - Private channels are excluded unless explicitly enabled.
-    """
-    guild_id = str(guild_id)
-    channel_id = str(channel_id)
+            if deletes:
+                db.executemany("""
+                    DELETE FROM messages
+                    WHERE guild_id = ? AND message_id = ?
+                """, deletes)
 
-    with _connect() as db:
-        server = db.execute("""
-            SELECT enabled
-            FROM guild_settings
-            WHERE guild_id = ?
-        """, (guild_id,)).fetchone()
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
 
-        if not server or not server["enabled"]:
-            return False
-
-        channel = db.execute("""
-            SELECT enabled
-            FROM channel_settings
-            WHERE guild_id = ? AND channel_id = ?
-        """, (guild_id, channel_id)).fetchone()
-
-        if channel is not None:
-            return bool(channel["enabled"])
-
-        return not is_private
+    return len(inserts) + len(edits) + len(deletes)
 
 
-# =========================
-# MESSAGE STORAGE
-# =========================
-
-def store_message(
-    guild_id,
-    channel_id,
-    message_id,
-    author_id,
-    author_name,
-    content,
-    created_at=None,
-    is_private=False,
-):
-    """Store a message only when its server and channel permit collection."""
-    content = (content or "").strip()
-
-    if not content:
-        return False
-
-    content = content[:MAX_MESSAGE_LENGTH]
-
-    guild_id = str(guild_id)
-    channel_id = str(channel_id)
-    message_id = str(message_id)
-    author_id = str(author_id)
-    author_name = str(author_name)[:200]
-
-    # Enforce both server and channel settings before storing.
-    if not is_channel_enabled(
-        guild_id,
-        channel_id,
-        is_private=is_private,
-    ):
-        return False
-
-    created_at = (
-        float(created_at)
-        if created_at is not None
-        else time.time()
-    )
-
-    with _connect() as db:
-        # Recheck server status while writing.
-        settings = db.execute("""
-            SELECT enabled
-            FROM guild_settings
-            WHERE guild_id = ?
-        """, (guild_id,)).fetchone()
-
-        if not settings or not settings["enabled"]:
-            return False
-
-        db.execute("""
-            DELETE FROM message_search
-            WHERE guild_id = ? AND message_id = ?
-        """, (guild_id, message_id))
-
-        db.execute("""
-            INSERT INTO messages (
-                guild_id, channel_id, message_id,
-                author_id, author_name, content, created_at, edited_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
-            ON CONFLICT(guild_id, message_id)
-            DO UPDATE SET
-                channel_id = excluded.channel_id,
-                author_id = excluded.author_id,
-                author_name = excluded.author_name,
-                content = excluded.content,
-                edited_at = ?
-        """, (
-            guild_id,
-            channel_id,
-            message_id,
-            author_id,
-            author_name,
-            content,
-            created_at,
-            time.time(),
-        ))
-
-        db.execute("""
-            INSERT INTO message_search (
-                guild_id, channel_id, message_id, author_name, content
-            )
-            VALUES (?, ?, ?, ?, ?)
-        """, (
-            guild_id,
-            channel_id,
-            message_id,
-            author_name,
-            content,
-        ))
-
-    return True
-
-
-def store_messages_batch(
+def save_import_page(
     guild_id,
     channel_id,
     records,
-    is_private=False,
-):
-    """
-    Insert a batch of message tuples in a single SQLite transaction.
-    records: list of (message_id, author_id, author_name, content, created_at)
-    """
-    if not records:
-        return 0
+    last_message_id=None,
+    complete: bool = False,
+    channel_meta=None,
+) -> int:
+    """Write one historical page and advance its checkpoint in one transaction."""
+    gid = int(guild_id)
+    cid = int(channel_id)
+    last_mid = int(last_message_id) if last_message_id is not None else None
+    now = time.time()
 
-    guild_id = str(guild_id)
-    channel_id = str(channel_id)
+    with _lock:
+        db = _get_conn()
+        db.execute("BEGIN")
+        try:
+            if channel_meta:
+                _upsert_channel_metas(db, [channel_meta])
 
-    if not is_channel_enabled(
-        guild_id,
-        channel_id,
-        is_private=is_private,
-    ):
-        return 0
+            inserted = 0
+            if records:
+                before = db.total_changes
+                db.executemany("""
+                    INSERT OR IGNORE INTO messages
+                        (message_id, guild_id, channel_id, author_id,
+                         author_name, content, created_at, edited_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+                """, records)
+                inserted = db.total_changes - before
 
-    with _connect() as db:
-        settings = db.execute("""
-            SELECT enabled
-            FROM guild_settings
+            db.execute("""
+                INSERT INTO import_progress
+                    (guild_id, channel_id, last_message_id,
+                     complete, threads_complete, updated_at)
+                VALUES (?, ?, ?, ?, 0, ?)
+                ON CONFLICT(guild_id, channel_id) DO UPDATE SET
+                    last_message_id = COALESCE(
+                        excluded.last_message_id,
+                        import_progress.last_message_id
+                    ),
+                    complete = excluded.complete,
+                    updated_at = excluded.updated_at
+            """, (gid, cid, last_mid, int(bool(complete)), now))
+            db.execute("COMMIT")
+            return inserted
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+
+
+def mark_threads_complete(guild_id, channel_id):
+    """Record that archived threads/posts for a parent channel have been queued."""
+    with _lock:
+        db = _get_conn()
+        db.execute("BEGIN")
+        try:
+            db.execute("""
+                INSERT INTO import_progress
+                    (guild_id, channel_id, last_message_id,
+                     complete, threads_complete, updated_at)
+                VALUES (?, ?, NULL, 0, 1, ?)
+                ON CONFLICT(guild_id, channel_id) DO UPDATE SET
+                    threads_complete = 1,
+                    updated_at = excluded.updated_at
+            """, (int(guild_id), int(channel_id), time.time()))
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+
+
+def get_import_progress(guild_id, channel_id) -> dict:
+    with _lock:
+        db = _get_conn()
+        row = db.execute("""
+            SELECT last_message_id, complete, threads_complete
+            FROM import_progress
+            WHERE guild_id = ? AND channel_id = ?
+        """, (int(guild_id), int(channel_id))).fetchone()
+
+    if row:
+        return {
+            "last_message_id": row["last_message_id"],
+            "complete": bool(row["complete"]),
+            "threads_complete": bool(row["threads_complete"]),
+        }
+    return {"last_message_id": None, "complete": False, "threads_complete": False}
+
+
+def get_guild_channels(guild_id) -> list:
+    """Return archived channel/thread metadata rows for one server."""
+    with _lock:
+        db = _get_conn()
+        rows = db.execute("""
+            SELECT channel_id, parent_id, name, is_private
+            FROM channels
             WHERE guild_id = ?
-        """, (guild_id,)).fetchone()
+        """, (int(guild_id),)).fetchall()
+    return [tuple(r) for r in rows]
 
-        if not settings or not settings["enabled"]:
-            return 0
 
-        msg_rows = []
-        search_rows = []
-        search_ids = []
+def get_channel_name(channel_id) -> str:
+    with _lock:
+        db = _get_conn()
+        row = db.execute(
+            "SELECT name FROM channels WHERE channel_id = ?",
+            (int(channel_id),),
+        ).fetchone()
+    return row["name"] if row and row["name"] else "unknown-channel"
 
-        for msg_id, author_id, author_name, content, created_at in records:
-            clean = (content or "").strip()[:MAX_MESSAGE_LENGTH]
-            if not clean:
-                continue
 
-            mid = str(msg_id)
-            aname = str(author_name)[:200]
-            ts = float(created_at) if created_at is not None else time.time()
-
-            search_ids.append((guild_id, mid))
-            msg_rows.append((
-                guild_id,
-                channel_id,
-                mid,
-                str(author_id),
-                aname,
-                clean,
-                ts,
-            ))
-            search_rows.append((
-                guild_id,
-                channel_id,
-                mid,
-                aname,
-                clean,
-            ))
-
-        if not msg_rows:
-            return 0
-
-        db.executemany("""
-            DELETE FROM message_search
-            WHERE guild_id = ? AND message_id = ?
-        """, search_ids)
-
-        db.executemany("""
-            INSERT INTO messages (
-                guild_id, channel_id, message_id,
-                author_id, author_name, content, created_at, edited_at
+def clear_guild_memory(guild_id) -> int:
+    """Delete all archived messages for a server (triggers clean FTS5 automatically)."""
+    gid = int(guild_id)
+    with _lock:
+        db = _get_conn()
+        db.execute("BEGIN")
+        try:
+            cursor = db.execute(
+                "DELETE FROM messages WHERE guild_id = ?",
+                (gid,),
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
-            ON CONFLICT(guild_id, message_id)
-            DO UPDATE SET
-                channel_id = excluded.channel_id,
-                author_id = excluded.author_id,
-                author_name = excluded.author_name,
-                content = excluded.content
-        """, msg_rows)
-
-        db.executemany("""
-            INSERT INTO message_search (
-                guild_id, channel_id, message_id, author_name, content
-            )
-            VALUES (?, ?, ?, ?, ?)
-        """, search_rows)
-
-    return len(msg_rows)
+            deleted = cursor.rowcount
+            db.execute("DELETE FROM channels WHERE guild_id = ?", (gid,))
+            db.execute("DELETE FROM import_progress WHERE guild_id = ?", (gid,))
+            db.execute("COMMIT")
+            return deleted
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
 
 
-def delete_message(guild_id, message_id):
-    """Delete one archived message and its search entry."""
-    guild_id = str(guild_id)
-    message_id = str(message_id)
+def clear_channel_memory(guild_id, channel_id) -> int:
+    """Delete archived messages and progress for one channel and any child threads."""
+    gid = int(guild_id)
+    cid = int(channel_id)
+    with _lock:
+        db = _get_conn()
+        db.execute("BEGIN")
+        try:
+            cursor = db.execute("""
+                DELETE FROM messages
+                WHERE guild_id = ?
+                  AND (
+                      channel_id = ?
+                      OR channel_id IN (
+                          SELECT channel_id FROM channels
+                          WHERE guild_id = ? AND parent_id = ?
+                      )
+                  )
+            """, (gid, cid, gid, cid))
+            deleted = cursor.rowcount
 
-    with _connect() as db:
-        db.execute("""
-            DELETE FROM message_search
-            WHERE guild_id = ? AND message_id = ?
-        """, (guild_id, message_id))
+            db.execute("""
+                DELETE FROM import_progress
+                WHERE guild_id = ?
+                  AND (
+                      channel_id = ?
+                      OR channel_id IN (
+                          SELECT channel_id FROM channels
+                          WHERE guild_id = ? AND parent_id = ?
+                      )
+                  )
+            """, (gid, cid, gid, cid))
 
-        cursor = db.execute("""
-            DELETE FROM messages
-            WHERE guild_id = ? AND message_id = ?
-        """, (guild_id, message_id))
+            db.execute("""
+                DELETE FROM channels
+                WHERE guild_id = ? AND (channel_id = ? OR parent_id = ?)
+            """, (gid, cid, cid))
 
-        return cursor.rowcount > 0
-
-
-def clear_guild_memory(guild_id):
-    """Delete a server's archived messages without changing its settings."""
-    guild_id = str(guild_id)
-
-    with _connect() as db:
-        db.execute("""
-            DELETE FROM message_search WHERE guild_id = ?
-        """, (guild_id,))
-
-        cursor = db.execute("""
-            DELETE FROM messages WHERE guild_id = ?
-        """, (guild_id,))
-
-        return cursor.rowcount
-
-
-def clear_channel_memory(guild_id, channel_id):
-    """Delete all archived messages belonging to one server channel."""
-    guild_id = str(guild_id)
-    channel_id = str(channel_id)
-
-    with _connect() as db:
-        db.execute("""
-            DELETE FROM message_search
-            WHERE guild_id = ? AND channel_id = ?
-        """, (guild_id, channel_id))
-
-        cursor = db.execute("""
-            DELETE FROM messages
-            WHERE guild_id = ? AND channel_id = ?
-        """, (guild_id, channel_id))
-
-        return cursor.rowcount
+            db.execute("COMMIT")
+            return deleted
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
 
 
 # =========================
 # SEARCH
 # =========================
 
+def _build_fts_expression(query: str) -> str:
+    """Strip stopwords and pick the 6 most selective keywords for fast FTS5."""
+    raw_terms = re.findall(r"\w+", query.lower(), flags=re.UNICODE)
+    seen = set()
+    filtered = []
+    fallback = []
+
+    for term in raw_terms:
+        if term in seen:
+            continue
+        seen.add(term)
+        if len(term) >= 2:
+            fallback.append(term)
+        if len(term) >= 3 and term not in _STOPWORDS:
+            filtered.append(term)
+
+    chosen = filtered if filtered else fallback
+    if not chosen:
+        return ""
+
+    # Longest words first = smallest posting lists = fastest BM25 ranking.
+    chosen.sort(key=len, reverse=True)
+    chosen = chosen[:6]
+
+    parts = []
+    for term in chosen:
+        escaped = term.replace('"', '""')
+        if len(term) >= 4:
+            parts.append(f'"{escaped}"*')
+        else:
+            parts.append(f'"{escaped}"')
+    return " OR ".join(parts)
+
+
 def search_messages(
     guild_id,
-    query,
+    query: str,
     allowed_channel_ids,
-    limit=DEFAULT_SEARCH_LIMIT
-):
-    """
-    Search messages in one server and an explicitly allowed channel set.
-
-    allowed_channel_ids must be calculated by bot.py using the requesting
-    user's current Discord channel permissions and enabled memory settings.
-    An omitted or empty allowlist returns no results.
-    """
-    guild_id = str(guild_id)
+    limit: int = DEFAULT_SEARCH_LIMIT,
+) -> list:
     query = (query or "").strip()
-
     if not query or not allowed_channel_ids:
         return []
 
-    channel_ids = list({
-        str(channel_id)
-        for channel_id in allowed_channel_ids
-    })
+    expression = _build_fts_expression(query)
+    if not expression:
+        return []
 
+    channel_ids = list({int(cid) for cid in allowed_channel_ids})
     if not channel_ids:
         return []
 
+    gid = int(guild_id)
     limit = max(1, min(int(limit), MAX_SEARCH_LIMIT))
-
-    # Construct a safe FTS expression from individual search terms.
-    terms = re.findall(r"\w+", query, flags=re.UNICODE)
-
-    if not terms:
-        return []
-
-    # OR permits partial matches when a query contains several keywords.
-    expression = " OR ".join(
-        '"' + term.replace('"', '""') + '"*'
-        for term in terms[:12]
-    )
-
     placeholders = ",".join("?" for _ in channel_ids)
 
     sql = f"""
@@ -618,20 +901,19 @@ def search_messages(
             m.edited_at
         FROM message_search
         JOIN messages AS m
-          ON m.guild_id = message_search.guild_id
-         AND m.message_id = message_search.message_id
+          ON m.message_id = message_search.rowid
         WHERE message_search MATCH ?
-          AND message_search.guild_id = ?
-          AND message_search.channel_id IN ({placeholders})
-          AND m.channel_id = message_search.channel_id
+          AND m.guild_id = ?
+          AND m.channel_id IN ({placeholders})
         ORDER BY rank
         LIMIT ?
     """
 
-    with _connect() as db:
+    with _lock:
+        db = _get_conn()
         rows = db.execute(
             sql,
-            [expression, guild_id, *channel_ids, limit]
+            [expression, gid, *channel_ids, limit],
         ).fetchall()
 
     return [dict(row) for row in rows]
@@ -641,87 +923,26 @@ def search_messages(
 # STATISTICS
 # =========================
 
-def get_stats(guild_id):
-    """Return archive statistics for a single server."""
-    guild_id = str(guild_id)
+def get_stats(guild_id) -> dict:
+    gid = int(guild_id)
+    with _lock:
+        db = _get_conn()
+        message_count = db.execute(
+            "SELECT COUNT(*) FROM messages WHERE guild_id = ?",
+            (gid,),
+        ).fetchone()[0]
 
-    with _connect() as db:
-        message_count = db.execute("""
-            SELECT COUNT(*) AS count
-            FROM messages
-            WHERE guild_id = ?
-        """, (guild_id,)).fetchone()["count"]
-
-        channel_count = db.execute("""
-            SELECT COUNT(DISTINCT channel_id) AS count
-            FROM messages
-            WHERE guild_id = ?
-        """, (guild_id,)).fetchone()["count"]
-
-    settings = get_guild_settings(guild_id)
+        channel_count = db.execute(
+            "SELECT COUNT(DISTINCT channel_id) FROM messages WHERE guild_id = ?",
+            (gid,),
+        ).fetchone()[0]
 
     return {
-        "enabled": bool(settings["enabled"]),
-        "notice_acknowledged": bool(
-            settings["notice_acknowledged"]
-        ),
+        "enabled": _guild_cache.get(gid, False),
+        "notice_acknowledged": _guild_notice_ack_cache.get(gid, False),
         "messages": message_count,
         "channels": channel_count,
     }
-
-
-def get_import_progress(guild_id, channel_id):
-    """Return the last saved historical-import checkpoint."""
-    with _connect() as db:
-        row = db.execute("""
-            SELECT last_message_id, complete
-            FROM import_progress
-            WHERE guild_id = ? AND channel_id = ?
-        """, (str(guild_id), str(channel_id))).fetchone()
-
-    return dict(row) if row else {
-        "last_message_id": None,
-        "complete": 0,
-    }
-
-
-def update_import_progress(
-    guild_id,
-    channel_id,
-    last_message_id=None,
-    complete=False,
-):
-    """Save a checkpoint so historical imports can resume."""
-    with _connect() as db:
-        db.execute("""
-            INSERT INTO import_progress (
-                guild_id, channel_id, last_message_id,
-                complete, updated_at
-            )
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(guild_id, channel_id)
-            DO UPDATE SET
-                last_message_id = excluded.last_message_id,
-                complete = excluded.complete,
-                updated_at = excluded.updated_at
-        """, (
-            str(guild_id),
-            str(channel_id),
-            str(last_message_id) if last_message_id else None,
-            int(bool(complete)),
-            time.time(),
-        ))
-
-
-def has_memory_notice(guild_id):
-    """Check whether automatic memory setup has posted its notice."""
-    with _connect() as db:
-        row = db.execute(
-            "SELECT 1 FROM memory_notices WHERE guild_id = ?",
-            (str(guild_id),),
-        ).fetchone()
-
-    return row is not None
 
 
 initialize_database()
